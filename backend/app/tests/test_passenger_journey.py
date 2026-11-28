@@ -94,6 +94,7 @@ def test_end_to_end_passenger_journey_and_qr_pairing():
         booking_id = booking.booking_id
         flight_id = flight.flight_id
         flight_num = flight.flight_number
+        gate_id = gate.boarding_gate_id
     finally:
         db.close()
 
@@ -171,7 +172,7 @@ def test_end_to_end_passenger_journey_and_qr_pairing():
     # 9. Boarding Gate B22 + Boarding Confirmation
     brd_res = client.post(
         "/api/v1/boarding-gate/verify-and-board",
-        json={"passengerId": pax_id, "boardingGateId": gate.boarding_gate_id, "flightNumber": flight_num, "scenarioState": 2},
+        json={"passengerId": pax_id, "boardingGateId": gate_id, "flightNumber": flight_num, "testPassengerMode": "valid"},
         headers=HEADERS,
     )
     assert brd_res.status_code == 200

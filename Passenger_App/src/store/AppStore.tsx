@@ -34,6 +34,7 @@ function mapFlightFromJourney(j: JourneySnapshot | null): Flight {
   const bp = j?.boarding_pass;
   const sched = f?.scheduled_departure ? new Date(f.scheduled_departure) : null;
   return {
+    id: String(f?.flight_id || j?.journey_id || 'FL-0'),
     flightNo: f?.flight_number || '—',
     airline: f?.airline || 'Smart Airport',
     from: f?.origin_iata || '—',
@@ -67,10 +68,10 @@ function mapBagsFromJourney(j: JourneySnapshot | null): Bag[] {
 function mapAlertsFromJourney(j: JourneySnapshot | null): AlertItem[] {
   return (j?.notifications || []).map((n) => ({
     id: n.id,
+    kind: n.type.includes('bag') ? 'baggage' : n.type.includes('safety') || n.type.includes('security') ? 'safety' : 'flight',
     title: n.type.replace(/^journey_/, '').replace(/_/g, ' ').toUpperCase(),
     body: n.content,
     time: n.sent_at ? new Date(n.sent_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'just now',
-    severity: n.type.includes('delay') || n.type.includes('fail') ? 'warn' : 'info',
     unread: n.unread,
   }));
 }

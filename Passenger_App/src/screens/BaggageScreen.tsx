@@ -41,7 +41,8 @@ function BagTimeline({ bag, index }: { bag: Bag; index: number }) {
   }, [lineAnim, active]);
 
   const lineHeight = lineAnim.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] });
-  const isReady = bag.status === 'Ready for Collection' || bag.status === 'Collected';
+  const stStr = String(bag.status);
+  const isReady = stStr === 'Ready for Collection' || stStr === 'Collected';
 
   return (
     <Enter delay={index * 120}>
