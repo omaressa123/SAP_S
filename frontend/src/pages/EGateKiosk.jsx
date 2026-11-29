@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import QRCode from 'qrcode'
 import { BadgeCheck, CreditCard, LockKeyhole, Plane, QrCode, ShieldCheck, Smartphone } from 'lucide-react'
 import { SmartGateApi, AiApi } from '../services/api'
 
@@ -30,6 +31,10 @@ export default function EGateKiosk() {
   const [faceMatching, setFaceMatching] = useState(false)
   const [countdown, setCountdown] = useState(15)
   const [apiLoading, setApiLoading] = useState(false)
+
+  // Mobile app QR code (generated after successful face match / gate clearance)
+  const [qrDataUrl, setQrDataUrl] = useState(null)
+  const [mobileUrl, setMobileUrl] = useState(null)
 
   // OCR and DB Persistence status
   const [ocrExtractedData, setOcrExtractedData] = useState(null)
@@ -94,6 +99,25 @@ export default function EGateKiosk() {
     }
     return () => clearInterval(countdownTimerRef.current)
   }, [currentStep])
+
+  // Generate scannable QR that opens the mobile app once the gate is cleared
+  useEffect(() => {
+    if (!faceMatched || !sessionId) return
+    const url =
+      `http://localhost/terminals/mobile?` +
+      `passengerId=${encodeURIComponent(dbSavedStatus?.passengerId || '')}&` +
+      `flightNumber=${encodeURIComponent(passenger.flightNumber)}&` +
+      `token=${encodeURIComponent(passenger.token)}&` +
+      `sessionId=${sessionId}`
+    setMobileUrl(url)
+    QRCode.toDataURL(
+      url,
+      { width: 340, margin: 3, color: { dark: '#071739', light: '#ffffff' } },
+      (err, dataUrl) => {
+        if (!err) setQrDataUrl(dataUrl)
+      }
+    )
+  }, [faceMatched, sessionId, passenger.flightNumber, passenger.token, dbSavedStatus?.passengerId])
 
   // Attach stream to video element when useWebcam changes
   useEffect(() => {
@@ -1294,6 +1318,29 @@ export default function EGateKiosk() {
                   <span>Passenger Passed • Reset for Next Traveler</span>
                 </button>
               </div>
+
+              {/* Mobile App QR — scan to open the traveler client */}
+              {qrDataUrl && (
+                <div className="mt-10 w-full max-w-md mx-auto bg-primary/95 rounded-3xl p-8 shadow-2xl border border-white/20 text-on-primary flex flex-col items-center gap-4">
+                  <div className="text-center">
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 text-white text-xs font-bold mb-2 block">
+                      <span className="material-symbols-outlined text-[16px]">smartphone</span>
+                      Traveler Client
+                    </span>
+                    <h2 className="text-lg font-extrabold text-on-primary">Scan to Open Mobile App</h2>
+                    <p className="text-primary-container/90 text-sm mt-1 leading-relaxed max-w-xs">
+                      Scan this QR with your phone camera to open your live boarding pass for{' '}
+                      <span className="font-bold text-primary-container">{passenger.flightNumber}</span>.
+                    </p>
+                  </div>
+                  <div className="bg-white p-3 rounded-2xl border border-white/30 shadow-xl inline-block">
+                    <img src={qrDataUrl} alt="Open mobile app" className="block" />
+                  </div>
+                  <div className="text-[10px] text-primary-container/70 font-mono truncate max-w-md leading-none">
+                    {mobileUrl}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
