@@ -205,8 +205,21 @@ def execute_boarding_verification(payload: BoardingGateVerifyRequest, db: Sessio
             except Exception as e:
                 print(f"[BoardingGate] Face match error for passenger {fe.passenger_id}: {e}")
 
-    # If no face matched in the entire database, STRICTLY REJECT: turnstile remains locked!
+    # If no face matched in the entire database, STRICTLY REJECT and audit in DB!
     if not best_p_id:
+        try:
+            db.add(FaceVerificationLog(
+                passenger_id=payload.passengerId,
+                equipment_id=payload.boardingGateId or 22,
+                checkpoint_type="boarding_gate",
+                cosine_similarity=round(float(best_sim), 4),
+                match_threshold=0.6,
+                verification_status="failed",
+                timestamp=now,
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
         return success_response(data={
             "cleared": False,
             "verificationResult": "unrecognized_face",

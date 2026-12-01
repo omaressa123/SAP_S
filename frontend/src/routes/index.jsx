@@ -9,7 +9,7 @@ const AdminLayout = lazy(() => import('../layouts/AdminLayout'))
 
 // Portal Landing
 const PortalLanding = lazy(() => import('../pages/PortalLanding'))
-const PassengerMobileInfo = lazy(() => import('../pages/PassengerMobileInfo'))
+const PassengerMobileApp = lazy(() => import('../pages/PassengerMobileApp'))
 
 // Terminal Screens (Module 1)
 const EGateKiosk = lazy(() => import('../pages/EGateKiosk'))
@@ -49,7 +49,7 @@ export default function AppRoutes() {
           <Route path="baggage-drop" element={<BaggageDrop />} />
           <Route path="security-gate" element={<EGateKiosk />} />
           <Route path="boarding-gate" element={<GateBoarding />} />
-          <Route path="mobile" element={<PassengerMobileInfo />} />
+          <Route path="mobile" element={<PassengerMobileApp />} />
         </Route>
 
         {/* ======================================================== */}

@@ -29,6 +29,9 @@
     },
     "plugins": [
       "expo-secure-store"
-    ]
+    ],
+    "experiments": {
+      "baseUrl": "/terminals/mobile/app"
+    }
   }
 }
