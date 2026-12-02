@@ -73,6 +73,7 @@ def get_all_bags(db: Session = Depends(get_db)):
         p = db.query(Passenger).filter(Passenger.passenger_id == b.passenger_id).first()
         results.append({
             "bagId": b.bag_id,
+            "passengerId": b.passenger_id,
             "passengerName": p.full_name if p else f"Passenger #{b.passenger_id}",
             "rfidTag": b.rfid_tag or f"RF-BAG-{b.bag_id}",
             "qrCode": b.qr_code or f"QR-BAG-{b.bag_id}",
