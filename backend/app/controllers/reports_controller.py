@@ -84,11 +84,11 @@ def passengers(
     if df:
         fv_q = fv_q.filter(m_identity.FaceVerificationLog.timestamp >= df)
         ci_q = ci_q.filter(m_checkin.CheckInRecord.checkin_time >= df)
-        bd_q = bd_q.filter(m_security.BoardingLog.boarding_time >= df)
+        bd_q = bd_q.filter(m_security.BoardingLog.timestamp >= df)
     if dt:
         fv_q = fv_q.filter(m_identity.FaceVerificationLog.timestamp <= dt)
         ci_q = ci_q.filter(m_checkin.CheckInRecord.checkin_time <= dt)
-        bd_q = bd_q.filter(m_security.BoardingLog.boarding_time <= dt)
+        bd_q = bd_q.filter(m_security.BoardingLog.timestamp <= dt)
 
     verified_rows = fv_q.all()
     checkin_rows = ci_q.all()
@@ -102,7 +102,7 @@ def passengers(
     activity_series = _bucket_by_day(
         [r.created_at for r in pax_rows]
         + [r.checkin_time for r in checkin_rows]
-        + [r.boarding_time for r in boarded_rows]
+        + [r.timestamp for r in boarded_rows]
         + [r.timestamp for r in verified_rows]
     )
 
@@ -295,12 +295,12 @@ def operations_report(
 
     if df:
         checkins = [c for c in checkins if c.checkin_time and c.checkin_time >= df]
-        boardings = [b for b in boardings if b.boarding_time and b.boarding_time >= df]
+        boardings = [b for b in boardings if b.timestamp and b.timestamp >= df]
         inspections = [i for i in inspections if i.scan_time and i.scan_time >= df]
         workflows = [w for w in workflows if w.started_at and w.started_at >= df]
     if dt:
         checkins = [c for c in checkins if c.checkin_time and c.checkin_time <= dt]
-        boardings = [b for b in boardings if b.boarding_time and b.boarding_time <= dt]
+        boardings = [b for b in boardings if b.timestamp and b.timestamp <= dt]
         inspections = [i for i in inspections if i.scan_time and i.scan_time <= dt]
         workflows = [w for w in workflows if w.started_at and w.started_at <= dt]
 
@@ -320,7 +320,7 @@ def operations_report(
 
     activity_series = _bucket_by_day(
         [c.checkin_time for c in checkins]
-        + [b.boarding_time for b in boardings]
+        + [b.timestamp for b in boardings]
         + [i.scan_time for i in inspections]
         + [w.started_at for w in workflows]
     )

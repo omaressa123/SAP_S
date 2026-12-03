@@ -15,13 +15,15 @@ from ..models.flights import Flight, Booking, Airport
 from ..models.check_in import Bag
 from ..models.security import BoardingGate, BoardingLog
 from ..services.storage_service import storage_service
+from ..services.gate_service import resolve_gate_and_flight, check_passenger_gate_access
 
 router = APIRouter()
 
 class BoardingGateVerifyRequest(BaseModel):
-    boardingGateId: Optional[int] = 22
-    flightId: Optional[int] = 1
-    flightNumber: Optional[str] = "QR-082"
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightId: Optional[int] = None
+    flightNumber: Optional[str] = None
     passengerId: Optional[int] = None
     capturedFrameBase64: Optional[str] = ""
     barcode: Optional[str] = ""
@@ -31,7 +33,9 @@ class BoardingGateVerifyRequest(BaseModel):
 class GateEnrollFaceRequest(BaseModel):
     passengerId: Optional[int] = 4
     capturedFrameBase64: str
-    flightNumber: Optional[str] = "QR-082"
+    flightNumber: Optional[str] = None
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
 
 
 @router.post("/enroll-face", dependencies=[Depends(verify_api_key)])
@@ -98,19 +102,44 @@ def execute_boarding_verification(payload: BoardingGateVerifyRequest, db: Sessio
     - If passenger matches QR-082 manifest -> approves (State 2 - BOARDING_APPROVED).
     """
     now = datetime.utcnow()
-    gate_flight = payload.flightNumber or "QR-082"
+    gate_obj, flight_obj = resolve_gate_and_flight(
+        db,
+        boarding_gate_id=payload.boardingGateId,
+        gate_code=payload.gateCode,
+        flight_number=payload.flightNumber,
+    )
+    gate_flight = flight_obj.flight_number if flight_obj else (payload.flightNumber or "QR-082")
+    gate_code = gate_obj.gate_number if gate_obj else "B22"
+    real_gate_id = gate_obj.boarding_gate_id if gate_obj else 11
 
     # 1. Barcode / Boarding Pass Scan Checks
     if payload.barcode:
         barcode_clean = payload.barcode.strip().upper()
-        if "EK204" in barcode_clean or "WRONG" in barcode_clean or "DENY" in barcode_clean:
-            return reject_wrong_flight(gate_flight, now)
-        elif "QR82" in barcode_clean or "VALID" in barcode_clean or "YEHIA" in barcode_clean or "DOE" in barcode_clean:
-            return approve_passenger(db, passenger_id=payload.passengerId or 4, gate_flight=gate_flight, gate_id=payload.boardingGateId, now=now, method="barcode")
+        if "WRONG" in barcode_clean or "DENY" in barcode_clean:
+            return reject_wrong_flight(gate_flight, now, gate_code=gate_code)
+        booking_match = db.query(Booking).filter(Booking.booking_reference.ilike(f"%{barcode_clean}%")).first()
+        if booking_match:
+            access = check_passenger_gate_access(db, booking_match.passenger_id, gate_obj, flight_obj)
+            if not access["allowed"]:
+                p_rec = db.query(Passenger).filter(Passenger.passenger_id == booking_match.passenger_id).first()
+                return reject_wrong_flight(
+                    gate_flight,
+                    now,
+                    gate_code=gate_code,
+                    passenger_name=p_rec.full_name if p_rec else "PASSENGER",
+                    passenger_id=booking_match.passenger_id,
+                    p_flight=access["passengerFlight"],
+                    assigned_gate=access["assignedGate"],
+                    db=db,
+                )
+            return approve_passenger(db, passenger_id=booking_match.passenger_id, gate_flight=gate_flight, gate_id=real_gate_id, now=now, method="barcode", gate_obj=gate_obj, flight_obj=flight_obj)
+        if gate_flight.replace("-", "").upper() in barcode_clean or "VALID" in barcode_clean:
+            return approve_passenger(db, passenger_id=payload.passengerId or 4, gate_flight=gate_flight, gate_id=real_gate_id, now=now, method="barcode", gate_obj=gate_obj, flight_obj=flight_obj)
+        return reject_wrong_flight(gate_flight, now, gate_code=gate_code)
 
     # 2. Check simulated test mode
     if payload.scenarioState == 3 or payload.testPassengerMode == "wrong_flight":
-        return reject_wrong_flight(gate_flight, now)
+        return reject_wrong_flight(gate_flight, now, gate_code=gate_code)
 
     if payload.testPassengerMode == "unknown":
         return success_response(data={
@@ -118,13 +147,13 @@ def execute_boarding_verification(payload: BoardingGateVerifyRequest, db: Sessio
             "verificationResult": "unrecognized_face",
             "state": 1,
             "title": "Face Not Recognized",
-            "message": "Biometric match failed: Face does not match any registered passenger for this flight.",
+            "message": f"Biometric match failed: Face does not match any registered passenger for Flight {gate_flight} at Gate {gate_code}.",
             "barrierStatus": "LOCKED & SEALED",
             "timestamp": now.isoformat() + "Z"
         })
 
     if payload.testPassengerMode == "valid":
-        return approve_passenger(db, passenger_id=payload.passengerId or 4, gate_flight=gate_flight, gate_id=payload.boardingGateId, now=now, method="biometric")
+        return approve_passenger(db, passenger_id=payload.passengerId or 4, gate_flight=gate_flight, gate_id=real_gate_id, now=now, method="biometric", gate_obj=gate_obj, flight_obj=flight_obj)
 
     # 3. Check for Live Camera Frame (Real Mode)
     frame = (payload.capturedFrameBase64 or "").strip()
@@ -234,53 +263,68 @@ def execute_boarding_verification(payload: BoardingGateVerifyRequest, db: Sessio
     identified_passenger = db.query(Passenger).filter(Passenger.passenger_id == best_p_id).first()
     p_name = identified_passenger.full_name if identified_passenger else "PASSENGER"
 
-    # Check which flight this passenger is booked on
-    booking = db.query(Booking).filter(Booking.passenger_id == best_p_id).order_by(Booking.booking_id.desc()).first()
-    p_flight = None
-    if booking:
-        p_flight = db.query(Flight).filter(Flight.flight_id == booking.flight_id).first()
+    # Check if passenger is booked on THIS gate's connected flight
+    access = check_passenger_gate_access(db, best_p_id, gate_obj, flight_obj)
+    if not access["allowed"]:
+        return reject_wrong_flight(
+            gate_flight,
+            now,
+            gate_code=gate_code,
+            passenger_name=p_name,
+            passenger_id=best_p_id,
+            p_flight=access["passengerFlight"],
+            assigned_gate=access["assignedGate"],
+            db=db,
+        )
 
-    p_flight_num = p_flight.flight_number if p_flight else "QR-082"
-
-    # If passenger is booked on a DIFFERENT flight -> Rejection (Wrong Gate / Flight Mismatch)
-    if p_flight and p_flight.flight_number and p_flight.flight_number.upper() != gate_flight.upper():
-        dest_apt = db.query(Airport).filter(Airport.airport_id == p_flight.destination_airport_id).first() if p_flight.destination_airport_id else None
-        dest_city = dest_apt.city if dest_apt else "Destination"
-        dest_iata = dest_apt.iata_code if dest_apt else "DXB"
-        return success_response(data={
-            "cleared": False,
-            "verificationResult": "flight_mismatch",
-            "state": 3,
-            "title": "Access Denied: Wrong Departure Gate",
-            "subtitle": f"Identified as {p_name}, but your ticket is for Flight {p_flight_num}.",
-            "identifiedTraveler": p_name,
-            "passengerId": best_p_id,
-            "discrepancyReason": f"Booked on {p_flight_num}, not {gate_flight}",
-            "correctFlight": f"{p_flight_num} • {dest_city} ({dest_iata})",
-            "assignedGate": "Concourse C • Gate C14",
-            "wayfindingAdvice": "Gate C14 is an estimated 7-minute walk. Head south toward Concourse C transit hub, take the express moving walkway to Level 2.",
-            "barrierStatus": "LOCKED & SEALED",
-            "auditLogId": f"DENY-{now.strftime('%M%S')}",
-            "timestamp": now.isoformat() + "Z"
-        })
-
-    # Passenger matches this flight -> APPROVE & CLEAR FOR BOARDING!
-    return approve_passenger(db, passenger_id=best_p_id, gate_flight=gate_flight, gate_id=payload.boardingGateId, now=now, method="biometric", match_score=best_score)
+    # Passenger matches this gate's connected flight -> APPROVE & CLEAR FOR BOARDING!
+    return approve_passenger(db, passenger_id=best_p_id, gate_flight=gate_flight, gate_id=real_gate_id, now=now, method="biometric", match_score=best_score, gate_obj=gate_obj, flight_obj=flight_obj)
 
 
-def reject_wrong_flight(gate_flight: str, now: datetime):
+def reject_wrong_flight(
+    gate_flight: str,
+    now: datetime,
+    gate_code: str = "B22",
+    passenger_name: str = "PASSENGER",
+    passenger_id: int = 0,
+    p_flight: Optional[Flight] = None,
+    assigned_gate: Optional[BoardingGate] = None,
+    db: Optional[Session] = None,
+):
+    if p_flight and p_flight.flight_number:
+        p_flight_num = p_flight.flight_number
+        dest_city = "Destination"
+        dest_iata = "DXB"
+        if db and p_flight.destination_airport_id:
+            dest_apt = db.query(Airport).filter(Airport.airport_id == p_flight.destination_airport_id).first()
+            if dest_apt:
+                dest_city = dest_apt.city or "Destination"
+                dest_iata = dest_apt.iata_code or "DXB"
+        assigned_gate_code = assigned_gate.gate_number if assigned_gate else "C14"
+        subtitle = f"Identified as {passenger_name}, but your ticket is for Flight {p_flight_num} (Gate {assigned_gate_code}), not {gate_flight} at Gate {gate_code}."
+        reason = f"Booked on {p_flight_num}, not {gate_flight}"
+        correct_flight = f"{p_flight_num} • {dest_city} ({dest_iata})"
+        assigned_gate_label = f"Gate {assigned_gate_code}"
+        advice = f"Please proceed to Gate {assigned_gate_code} for Flight {p_flight_num}."
+    else:
+        subtitle = f"Identified as {passenger_name}, but no valid booking was found for Flight {gate_flight} at Gate {gate_code}."
+        reason = f"No booking on {gate_flight}"
+        correct_flight = "Check Departures Desk"
+        assigned_gate_label = "Information Desk"
+        advice = f"You do not have a confirmed boarding pass for Flight {gate_flight} at Gate {gate_code}. Please see gate staff."
+
     return success_response(data={
         "cleared": False,
         "verificationResult": "flight_mismatch",
         "state": 3,
-        "title": "Access Denied: Wrong Departure Gate",
-        "subtitle": f"You are not registered on the passenger manifest for Flight {gate_flight} (Doha).",
-        "identifiedTraveler": "MR. ALEX SMITH",
-        "passengerId": 30,
-        "discrepancyReason": f"Not on {gate_flight} Manifest",
-        "correctFlight": "EK-204 • Dubai (DXB)",
-        "assignedGate": "Concourse C • Gate C14",
-        "wayfindingAdvice": "Gate C14 is an estimated 7-minute walk. Head south toward Concourse C transit hub, take the express moving walkway to Level 2.",
+        "title": f"Access Denied: Gate {gate_code}",
+        "subtitle": subtitle,
+        "identifiedTraveler": passenger_name,
+        "passengerId": passenger_id,
+        "discrepancyReason": reason,
+        "correctFlight": correct_flight,
+        "assignedGate": assigned_gate_label,
+        "wayfindingAdvice": advice,
         "barrierStatus": "LOCKED & SEALED",
         "auditLogId": f"DENY-{now.strftime('%M%S')}",
         "timestamp": now.isoformat() + "Z"
@@ -315,8 +359,8 @@ def get_gate_manifest(flightNumber: Optional[str] = "QR-082", db: Session = Depe
     return success_response(data=results)
 
 
-def approve_passenger(db: Session, passenger_id: Optional[int], gate_flight: str, gate_id: Optional[int], now: datetime, method: str = "biometric", match_score: float = 95.0):
-    """Approves passenger boarding for Gate B22 with real database-backed details."""
+def approve_passenger(db: Session, passenger_id: Optional[int], gate_flight: str, gate_id: Optional[int], now: datetime, method: str = "biometric", match_score: float = 95.0, gate_obj: Optional[BoardingGate] = None, flight_obj: Optional[Flight] = None):
+    """Approves passenger boarding for the selected gate with real database-backed details."""
     passenger = None
     if passenger_id:
         passenger = db.query(Passenger).filter(Passenger.passenger_id == passenger_id).first()
@@ -395,16 +439,18 @@ def approve_passenger(db: Session, passenger_id: Optional[int], gate_flight: str
     booking_ref = booking.booking_reference if booking else f"P{p_id:04d}"
     manifest_id = f"#{gate_flight.replace('-', '')}-{booking_ref}"
 
-    gate_name = "Gate B22"
+    dynamic_gate = gate_obj.gate_number if gate_obj and gate_obj.gate_number else "B22"
     pathway = "Jetbridge Open"
     pathway_detail = "Door 2L Direct"
+    real_flight_id = flight_obj.flight_id if flight_obj else (booking.flight_id if booking else 1)
+    real_gate_id = gate_obj.boarding_gate_id if gate_obj else (gate_id or 11)
 
     # Audit logging to PostgreSQL
     try:
         log_entry = BoardingLog(
             passenger_id=p_id,
-            flight_id=1,
-            boarding_gate_id=gate_id or 22,
+            flight_id=real_flight_id,
+            boarding_gate_id=real_gate_id,
             boarding_status="boarded",
             timestamp=now,
             created_at=now,
@@ -413,13 +459,11 @@ def approve_passenger(db: Session, passenger_id: Optional[int], gate_flight: str
         db.add(log_entry)
         try:
             from ..services import journey_service as js
-            gate_row = db.query(BoardingGate).filter(BoardingGate.boarding_gate_id == (gate_id or 22)).first()
-            dynamic_gate = gate_row.gate_number if gate_row and gate_row.gate_number else "B22"
             journey = js.get_or_create_journey(
                 db,
                 passenger_id=p_id,
                 booking_id=booking.booking_id if booking else None,
-                flight_id=booking.flight_id if booking else None,
+                flight_id=real_flight_id,
             )
             js.record_touchpoint(
                 db,
@@ -458,7 +502,7 @@ def approve_passenger(db: Session, passenger_id: Optional[int], gate_flight: str
         "manifestId": manifest_id,
         "seatNumber": seat_num,
         "group": group_num,
-        "gate": "B22",
+        "gate": dynamic_gate,
         "flightNumber": gate_flight,
         "destination": dest_name,
         "cabinClass": cabin,

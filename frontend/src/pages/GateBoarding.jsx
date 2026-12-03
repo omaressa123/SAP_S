@@ -13,6 +13,8 @@ export default function GateBoarding() {
   const [enrollSuccess, setEnrollSuccess] = useState(null)
   const [uploadedFacePreview, setUploadedFacePreview] = useState(null)
   const [personaMode, setPersonaMode] = useState('real') // 'real', 'wrong_flight', 'unknown'
+  const [gates, setGates] = useState([])
+  const [selectedGate, setSelectedGate] = useState(null)
 
   const [passengerData, setPassengerData] = useState({
     name: '',
@@ -22,7 +24,7 @@ export default function GateBoarding() {
     seat: '',
     zone: '',
     gate: 'GATE B22',
-    destination: 'Doha Intl (DOH)',
+    destination: 'Doha (DOH)',
     matchConfidence: 95.0,
     cabinClass: 'Economy',
     priorityBoarding: false,
@@ -33,25 +35,64 @@ export default function GateBoarding() {
     pathwayDetail: 'Door 2L Direct'
   })
 
+  // Load boarding gates and their connected flights from PostgreSQL
+  useEffect(() => {
+    let mounted = true
+    SmartGateApi.getGates()
+      .then((list) => {
+        if (!mounted || !Array.isArray(list) || list.length === 0) return
+        setGates(list)
+        const def = list.find((g) => g.gateCode === 'B22') || list[0]
+        setSelectedGate(def)
+        setPassengerData((prev) => ({
+          ...prev,
+          gate: `GATE ${def.gateCode}`,
+          flightNumber: def.connectedFlight?.flightNumber || prev.flightNumber,
+          destination: def.connectedFlight?.destinationLabel || prev.destination,
+        }))
+      })
+      .catch(() => {})
+    return () => { mounted = false }
+  }, [])
+
+  const handleGateChange = (gateIdStr) => {
+    const g = gates.find((item) => String(item.boardingGateId) === String(gateIdStr))
+    if (!g) return
+    setSelectedGate(g)
+    setScanError(null)
+    setEnrollSuccess(null)
+    setCurrentState(1)
+    setPassengerData((prev) => ({
+      ...prev,
+      gate: `GATE ${g.gateCode}`,
+      flightNumber: g.connectedFlight?.flightNumber || 'UNASSIGNED',
+      destination: g.connectedFlight?.destinationLabel || 'No Connected Flight',
+    }))
+  }
+
   // DOM Refs
   const timerRef = useRef(null)
   const videoRef = useRef(null)
   const streamRef = useRef(null)
   const fileInputRef = useRef(null)
 
+  const activeGateCode = selectedGate?.gateCode || 'B22'
+  const activeFlightNum = selectedGate?.connectedFlight?.flightNumber || passengerData.flightNumber || 'QR-082'
+  const activeDestLabel = selectedGate?.connectedFlight?.destinationLabel || passengerData.destination || 'Doha (DOH)'
+
   const translations = {
     EN: {
-      gateTitle: "GATE B22",
-      flightLabel: "QR-082 • Doha (DOH)",
+      gateTitle: `GATE ${activeGateCode}`,
+      flightLabel: `${activeFlightNum} • ${activeDestLabel}`,
       s1Pill: "SECURE IDENTITY VERIFICATION",
       s1Title: "Look Directly into the Camera",
-      s1Sub: "Matching live facial biometrics against Flight QR-082 passenger database.",
+      s1Sub: `Matching live facial biometrics against Flight ${activeFlightNum} passenger database at Gate ${activeGateCode}.`,
       s2Cleared: "PASSENGER CLEARED FOR BOARDING",
       s2Title: `Welcome Aboard, ${passengerData.name}`,
-      s2Instruction: "e-Gate Barriers Opening • Please Proceed Through Gate B22",
+      s2Instruction: `e-Gate Barriers Opening • Please Proceed Through Gate ${activeGateCode}`,
       s3Badge: "BOARDING NOT AUTHORIZED AT THIS GATE",
-      s3Title: "Access Denied: Wrong Departure Gate",
-      s3Sub: "You are not registered on the passenger manifest for Flight QR-082 (Doha).",
+      s3Title: `Access Denied: Gate ${activeGateCode}`,
+      s3Sub: `You are not registered on the passenger manifest for Flight ${activeFlightNum}.`,
       s4Title: "Scan Boarding Pass",
       s4Sub: "Place your digital mobile pass or printed paper barcode face-down on the reader glass."
     },
@@ -225,8 +266,10 @@ export default function GateBoarding() {
     try {
       const res = await SmartGateApi.enrollGateFace({
         capturedFrameBase64: frame,
-        passengerId: passengerData.passengerId || 36,
-        flightNumber: passengerData.flightNumber || 'QR-082'
+        passengerId: passengerData.passengerId || 4,
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum
       })
       if (res.success) {
         setEnrollSuccess(res.message || `Face photo successfully linked to ${passengerData.name} in database!`)
@@ -258,8 +301,9 @@ export default function GateBoarding() {
     try {
       const res = await SmartGateApi.verifyAndBoard({
         capturedFrameBase64: frame,
-        flightNumber: 'QR-082',
-        boardingGateId: 22,
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum,
         testPassengerMode: personaMode
       })
 
@@ -337,7 +381,9 @@ export default function GateBoarding() {
         const res = await SmartGateApi.verifyAndBoard({
           testPassengerMode: 'valid',
           passengerId: passengerData.passengerId,
-          flightNumber: passengerData.flightNumber || 'QR-082'
+          boardingGateId: selectedGate?.boardingGateId,
+          gateCode: selectedGate?.gateCode,
+          flightNumber: activeFlightNum
         })
         if (res.cleared) {
           setPassengerData(prev => ({
@@ -390,12 +436,32 @@ export default function GateBoarding() {
       {/* Top Header */}
       <header className="kiosk-page-header gate-boarding-header" dir="ltr">
         <div className="h-20 w-full px-6 lg:px-10 flex items-center justify-between gap-6">
-          <div className="flex min-w-0 items-center gap-3">
-              <span className="inline-flex items-center px-3 py-1 rounded bg-[#006194] text-white font-bold text-sm tracking-wide">
-                {t.gateTitle}
-              </span>
+          <div className="flex min-w-0 items-center gap-3 flex-wrap">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#006194] text-white font-bold text-sm tracking-wide shadow-sm">
+                <span className="material-symbols-outlined text-[16px]">door_front</span>
+                <select
+                  aria-label="Select Boarding Gate"
+                  value={selectedGate?.boardingGateId || ''}
+                  onChange={(e) => handleGateChange(e.target.value)}
+                  className="bg-transparent text-white font-bold text-sm outline-none cursor-pointer pr-1"
+                >
+                  {gates.length === 0 ? (
+                    <option value="" className="text-[#131b2e]">GATE B22</option>
+                  ) : (
+                    gates.map((g) => (
+                      <option key={g.boardingGateId} value={g.boardingGateId} className="text-[#131b2e]">
+                        GATE {g.gateCode} {g.connectedFlight ? `(${g.connectedFlight.flightNumber})` : '(No Flight)'}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
               <div className="flex items-center gap-2 text-sm text-[#4a5a75]">
-                <span className="font-semibold text-[#131b2e]">{passengerData.flightNumber} • {passengerData.destination}</span>
+                <span className="font-semibold text-[#131b2e]">
+                  {selectedGate?.connectedFlight
+                    ? `${selectedGate.connectedFlight.flightNumber} • ${selectedGate.connectedFlight.destinationLabel} • ${selectedGate.connectedFlight.status}`
+                    : `${passengerData.flightNumber} • ${passengerData.destination}`}
+                </span>
               </div>
           </div>
 
@@ -865,8 +931,10 @@ export default function GateBoarding() {
                     type="button"
                     onClick={async () => {
                       const res = await SmartGateApi.verifyAndBoard({
-                        barcode: 'QR82-VALID-PASS',
-                        flightNumber: passengerData.flightNumber || 'QR-082',
+                        barcode: `${activeFlightNum.replace('-', '')}-VALID-PASS`,
+                        boardingGateId: selectedGate?.boardingGateId,
+                        gateCode: selectedGate?.gateCode,
+                        flightNumber: activeFlightNum,
                         passengerId: passengerData.passengerId
                       })
                       if (res.cleared) {
@@ -898,7 +966,12 @@ export default function GateBoarding() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await SmartGateApi.verifyAndBoard({ barcode: 'EK204-WRONG-PASS', flightNumber: 'QR-082' })
+                      await SmartGateApi.verifyAndBoard({
+                        barcode: 'EK204-WRONG-PASS',
+                        boardingGateId: selectedGate?.boardingGateId,
+                        gateCode: selectedGate?.gateCode,
+                        flightNumber: activeFlightNum
+                      })
                       handleToolbarState(3)
                     }}
                     className="h-12 rounded-xl bg-white text-[#ba1a1a] hover:bg-[#ffdad6] transition-all font-bold text-xs flex items-center justify-center shadow-sm border border-[#ba1a1a]/30"

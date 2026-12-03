@@ -13,6 +13,7 @@ from ..models.identity import Passenger, FaceEnrollment, TravelDocument
 from ..models.flights import Flight, Booking, Airport
 from ..models.check_in import Bag, BagCheckpointLog, CheckInRecord
 from ..services.biometric_service import biometric_service
+from ..services.gate_service import resolve_gate_and_flight, check_passenger_gate_access
 
 router = APIRouter()
 
@@ -29,7 +30,9 @@ class WeighBagRequest(BaseModel):
 class IssueTagRequest(BaseModel):
     passengerId: int
     bookingId: Optional[int] = None
-    flightNumber: Optional[str] = "QR-082"
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightNumber: Optional[str] = None
     weightKg: float = 18.2
     bagIndex: int = 1
     totalBags: int = 2
@@ -38,13 +41,17 @@ class DispatchBagRequest(BaseModel):
     passengerId: int
     bagId: Optional[int] = None
     tagNumber: Optional[str] = None
-    flightNumber: Optional[str] = "QR-082"
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightNumber: Optional[str] = None
 
 class IdentifyPassengerRequest(BaseModel):
     capturedFrameBase64: Optional[str] = None
     passengerId: Optional[int] = None
     barcode: Optional[str] = None
-    flightNumber: Optional[str] = "QR-082"
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightNumber: Optional[str] = None
 
 
 @router.post("/identify-passenger", dependencies=[Depends(verify_api_key)])
@@ -142,9 +149,37 @@ def identify_passenger(payload: IdentifyPassengerRequest, db: Session = Depends(
             "message": "Passenger not recognized."
         })
 
-    # Find booking and flight
-    booking = db.query(Booking).filter(Booking.passenger_id == passenger.passenger_id).order_by(Booking.booking_id.desc()).first()
-    flight = db.query(Flight).filter(Flight.flight_id == booking.flight_id).first() if booking else None
+    gate_obj, flight_obj = resolve_gate_and_flight(
+        db,
+        boarding_gate_id=payload.boardingGateId,
+        gate_code=payload.gateCode,
+        flight_number=payload.flightNumber,
+    )
+    gate_code = gate_obj.gate_number if gate_obj else "B22"
+    gate_flight = flight_obj.flight_number if flight_obj else (payload.flightNumber or "QR-082")
+
+    # Enforce gate-flight access check
+    access = check_passenger_gate_access(db, passenger.passenger_id, gate_obj, flight_obj)
+    if not access["allowed"]:
+        p_fl = access.get("passengerFlight")
+        p_gt = access.get("assignedGate")
+        if p_fl:
+            p_gate_code = p_gt.gate_number if p_gt else "Assigned Gate"
+            msg = f"Access Denied at Gate {gate_code}: {passenger.full_name} is booked on Flight {p_fl.flight_number} (Gate {p_gate_code}), not {gate_flight}."
+        else:
+            msg = f"Access Denied at Gate {gate_code}: {passenger.full_name} has no valid booking for Flight {gate_flight}."
+        return success_response(data={
+            "identified": False,
+            "wrongGate": True,
+            "passengerId": passenger.passenger_id,
+            "fullName": passenger.full_name,
+            "bookedFlight": p_fl.flight_number if p_fl else None,
+            "assignedGate": f"Gate {p_gt.gate_number}" if p_gt else None,
+            "message": msg,
+        })
+
+    booking = access["booking"]
+    flight = flight_obj
 
     # Destination
     dest_iata = "DOH"
@@ -166,7 +201,7 @@ def identify_passenger(payload: IdentifyPassengerRequest, db: Session = Depends(
         "passportNumber": doc.document_number if doc and doc.document_number else "P7829910",
         "bookingReference": booking.booking_reference if booking else f"QR-{passenger.passenger_id}K2X",
         "bookingId": booking.booking_id if booking else 1,
-        "flightNumber": flight.flight_number if flight else (payload.flightNumber or "QR-082"),
+        "flightNumber": gate_flight,
         "destinationIata": dest_iata,
         "destinationName": dest_name,
         "cabinClass": booking.booking_class if booking else "Economy Class",
@@ -174,20 +209,28 @@ def identify_passenger(payload: IdentifyPassengerRequest, db: Session = Depends(
         "matchConfidence": match_score,
         "baggageEntitlement": "2 Bags (23.0 kg each)",
         "checkedBagCount": len(existing_bags),
-        "gate": "Gate B22 • Zone 2",
+        "gate": f"Gate {gate_code}",
         "boardingTime": "14:15"
     })
 
 
 @router.get("/manifest-passengers", dependencies=[Depends(verify_api_key)])
-def get_manifest_passengers(flightNumber: Optional[str] = "QR-082", db: Session = Depends(get_db)):
+def get_manifest_passengers(
+    flightNumber: Optional[str] = None,
+    boardingGateId: Optional[int] = None,
+    gateCode: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
     """
-    Returns registered manifest passengers on this flight for manual boarding pass selection / testing.
+    Returns registered manifest passengers on the selected gate's flight.
     """
-    passengers = db.query(Passenger).join(Booking, Booking.passenger_id == Passenger.passenger_id).limit(10).all()
+    _, flight_obj = resolve_gate_and_flight(db, boarding_gate_id=boardingGateId, gate_code=gateCode, flight_number=flightNumber)
+    query = db.query(Passenger, Booking).join(Booking, Booking.passenger_id == Passenger.passenger_id)
+    if flight_obj:
+        query = query.filter(Booking.flight_id == flight_obj.flight_id)
+    rows = query.limit(15).all()
     results = []
-    for p in passengers:
-        booking = db.query(Booking).filter(Booking.passenger_id == p.passenger_id).first()
+    for p, booking in rows:
         results.append({
             "passengerId": p.passenger_id,
             "fullName": p.full_name,
@@ -248,13 +291,26 @@ def issue_bag_tag(payload: IssueTagRequest, db: Session = Depends(get_db)):
     passenger = db.query(Passenger).filter(Passenger.passenger_id == p_id).first()
     p_name = passenger.full_name if passenger else "DOE, JOHNATHAN MR"
 
-    booking = db.query(Booking).filter(Booking.passenger_id == p_id).order_by(Booking.booking_id.desc()).first()
+    gate_obj, flight_obj = resolve_gate_and_flight(
+        db,
+        boarding_gate_id=payload.boardingGateId,
+        gate_code=payload.gateCode,
+        flight_number=payload.flightNumber,
+    )
+    gate_flight = flight_obj.flight_number if flight_obj else (payload.flightNumber or "QR-082")
+    dest_apt = db.query(Airport).filter(Airport.airport_id == flight_obj.destination_airport_id).first() if flight_obj and flight_obj.destination_airport_id else None
+    dest_iata = dest_apt.iata_code if dest_apt else "DOH"
+    dest_city = dest_apt.city if dest_apt else "Doha Hamad International"
+
+    booking = db.query(Booking).filter(Booking.passenger_id == p_id, Booking.flight_id == flight_obj.flight_id).first() if flight_obj else None
+    if not booking:
+        booking = db.query(Booking).filter(Booking.passenger_id == p_id).order_by(Booking.booking_id.desc()).first()
     b_id = booking.booking_id if booking else payload.bookingId
 
     tag_suffix = random.randint(100000, 999999)
-    flight_clean = (payload.flightNumber or "QR-082").replace("-", "")
+    flight_clean = gate_flight.replace("-", "")
     rfid_tag = f"RF{flight_clean}{p_id:03d}{payload.bagIndex}{tag_suffix}"
-    qr_code = f"{payload.flightNumber or 'QR-082'}-{tag_suffix}-DOH"
+    qr_code = f"{gate_flight}-{tag_suffix}-{dest_iata}"
 
     # Register Bag in PostgreSQL
     new_bag = Bag(
@@ -278,9 +334,9 @@ def issue_bag_tag(payload: IssueTagRequest, db: Session = Depends(get_db)):
         "tagNumber": qr_code,
         "rfidTag": rfid_tag,
         "passengerName": p_name,
-        "flightNumber": payload.flightNumber or "QR-082",
-        "destination": "DOH",
-        "destinationCity": "Doha Hamad International",
+        "flightNumber": gate_flight,
+        "destination": dest_iata,
+        "destinationCity": dest_city,
         "weightKg": payload.weightKg,
         "bagIndex": payload.bagIndex,
         "totalBags": payload.totalBags,
@@ -338,15 +394,27 @@ def dispatch_bag_to_flight(payload: DispatchBagRequest, db: Session = Depends(ge
             pass
         db.commit()
 
+    gate_obj, flight_obj = resolve_gate_and_flight(
+        db,
+        boarding_gate_id=payload.boardingGateId,
+        gate_code=payload.gateCode,
+        flight_number=payload.flightNumber,
+    )
+    gate_code = gate_obj.gate_number if gate_obj else "B22"
+    gate_flight = flight_obj.flight_number if flight_obj else (payload.flightNumber or "QR-082")
+    dest_apt = db.query(Airport).filter(Airport.airport_id == flight_obj.destination_airport_id).first() if flight_obj and flight_obj.destination_airport_id else None
+    dest_iata = dest_apt.iata_code if dest_apt else "DOH"
+    dest_city = dest_apt.city if dest_apt else "Doha Hamad Intl"
+
     return success_response(data={
         "cleared": True,
         "bagId": bag.bag_id if bag else 1,
-        "tagNumber": bag.qr_code if bag else (payload.tagNumber or "QR-082-992144-DOH"),
-        "sorterAllocation": "Carousel Chute #14 (DOH)",
+        "tagNumber": bag.qr_code if bag else (payload.tagNumber or f"{gate_flight}-992144-{dest_iata}"),
+        "sorterAllocation": f"Carousel Chute #14 ({dest_iata})",
         "conveyorSpeed": "1.20 m/s",
         "airlockDoor": "INJECT_AND_CLOSE",
-        "arrivalCarousel": "Doha Hamad Intl (DOH) • Claim Carousel #08",
-        "nextStation": "Gate B22 • Concourse B • Level 2",
+        "arrivalCarousel": f"{dest_city} ({dest_iata}) • Claim Carousel #08",
+        "nextStation": f"Gate {gate_code} • {gate_flight}",
         "securityWaitTime": "~7-9 min walk • Light Traffic",
         "timestamp": now.isoformat() + "Z"
     })

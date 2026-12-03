@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { BaggageDropApi } from '../services/api'
+import { BaggageDropApi, SmartGateApi } from '../services/api'
 
 export default function BaggageDrop() {
   const [currentStep, setCurrentStep] = useState(1)
@@ -24,14 +24,21 @@ export default function BaggageDrop() {
 
   // Live passenger state linked to PostgreSQL
   const [passenger, setPassenger] = useState(null)
+  const [gates, setGates] = useState([])
+  const [selectedGate, setSelectedGate] = useState(null)
 
-  // Default Flight Info (for pre-identification display)
+  const activeGateCode = selectedGate?.gateCode || 'B22'
+  const activeFlightNum = selectedGate?.connectedFlight?.flightNumber || 'QR-082'
+  const activeDestIata = selectedGate?.connectedFlight?.destinationAirport || 'DOH'
+  const activeDestName = selectedGate?.connectedFlight?.destinationLabel || 'Doha Hamad Intl'
+
+  // Dynamic Flight Info based on selected Gate
   const defaultFlight = {
-    flightNumber: 'QR-082',
-    destinationIata: 'DOH',
-    destinationName: 'Doha Hamad Intl',
-    airline: 'Qatar Airways • Boeing 777-300ER',
-    gate: 'Gate B22 • Zone 2',
+    flightNumber: activeFlightNum,
+    destinationIata: activeDestIata,
+    destinationName: activeDestName,
+    airline: selectedGate?.connectedFlight?.airline || 'Qatar Airways',
+    gate: `Gate ${activeGateCode}`,
     boardingTime: '14:15'
   }
 
@@ -110,11 +117,40 @@ export default function BaggageDrop() {
     setWebcamActive(false)
   }
 
-  // Load manifest passengers on mount for manual boarding pass option
+  const handleGateChange = async (gateIdStr) => {
+    const g = gates.find((item) => String(item.boardingGateId) === String(gateIdStr))
+    if (!g) return
+    setSelectedGate(g)
+    setIsIdentified(false)
+    setPassenger(null)
+    setScanError(null)
+    setCurrentStep(1)
+    const flNum = g.connectedFlight?.flightNumber || 'QR-082'
+    try {
+      const res = await BaggageDropApi.getManifestPassengers(flNum)
+      if (res && Array.isArray(res)) setManifestList(res)
+    } catch {
+      // ignore
+    }
+  }
+
+  // Load gates and manifest passengers on mount
   useEffect(() => {
-    const loadManifest = async () => {
+    const loadGatesAndManifest = async () => {
+      let initialFlight = 'QR-082'
       try {
-        const res = await BaggageDropApi.getManifestPassengers('QR-082')
+        const gList = await SmartGateApi.getGates()
+        if (Array.isArray(gList) && gList.length > 0) {
+          setGates(gList)
+          const def = gList.find((g) => g.gateCode === 'B22') || gList[0]
+          setSelectedGate(def)
+          initialFlight = def.connectedFlight?.flightNumber || 'QR-082'
+        }
+      } catch (err) {
+        console.warn('Could not load gates', err)
+      }
+      try {
+        const res = await BaggageDropApi.getManifestPassengers(initialFlight)
         if (res && Array.isArray(res)) {
           setManifestList(res)
         }
@@ -122,7 +158,7 @@ export default function BaggageDrop() {
         console.warn('Could not load manifest list', err)
       }
     }
-    loadManifest()
+    loadGatesAndManifest()
 
     // Start camera if on Step 1
     if (currentStep === 1) {
@@ -214,11 +250,13 @@ export default function BaggageDrop() {
       return
     }
 
-    showToast('Scanning face biometric and matching against Flight QR-082 manifest...')
+    showToast(`Scanning face biometric and matching against Flight ${activeFlightNum} (Gate ${activeGateCode})...`)
     try {
       const res = await BaggageDropApi.identifyPassenger({
         capturedFrameBase64: frame,
-        flightNumber: 'QR-082'
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum
       })
 
       if (res && res.identified) {
@@ -228,7 +266,7 @@ export default function BaggageDrop() {
         showToast(`Biometric Confirmed: ${res.fullName} (${res.matchConfidence}% match).`)
       } else {
         setIsIdentified(false)
-        setScanError(res?.message || 'Biometric match failed: Face does not match registered passenger for Flight QR-082.')
+        setScanError(res?.message || `Biometric match failed: Face does not match registered passenger for Flight ${activeFlightNum} at Gate ${activeGateCode}.`)
       }
     } catch (err) {
       console.warn('Biometric API error:', err)
@@ -254,7 +292,9 @@ export default function BaggageDrop() {
         try {
           const res = await BaggageDropApi.identifyPassenger({
             capturedFrameBase64: base64Data,
-            flightNumber: 'QR-082'
+            boardingGateId: selectedGate?.boardingGateId,
+            gateCode: selectedGate?.gateCode,
+            flightNumber: activeFlightNum
           })
           if (res && res.identified) {
             setIsIdentified(true)
@@ -263,7 +303,7 @@ export default function BaggageDrop() {
             showToast(`Biometric Confirmed: ${res.fullName} (${res.matchConfidence}% match).`)
           } else {
             setIsIdentified(false)
-            setScanError(res?.message || 'Uploaded photo did not match registered manifest for Flight QR-082.')
+            setScanError(res?.message || `Uploaded photo did not match registered manifest for Flight ${activeFlightNum} at Gate ${activeGateCode}.`)
           }
         } catch (err) {
           setScanError(err.message || 'Error processing uploaded photo.')
@@ -284,7 +324,9 @@ export default function BaggageDrop() {
     try {
       const res = await BaggageDropApi.identifyPassenger({
         barcode: barcode.trim(),
-        flightNumber: 'QR-082'
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum
       })
       if (res && res.identified) {
         setIsIdentified(true)
@@ -342,6 +384,9 @@ export default function BaggageDrop() {
       const res = await BaggageDropApi.issueTag({
         passengerId: passenger?.passengerId || 5,
         bookingId: passenger?.bookingId || 1,
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum,
         weightKg: parseFloat(currentWeightVal),
         bagIndex: 1,
         totalBags: bagCount
@@ -370,7 +415,10 @@ export default function BaggageDrop() {
       const res = await BaggageDropApi.dispatchBag({
         passengerId: passenger?.passengerId || 5,
         bagId: tagData.bagId,
-        tagNumber: tagData.tagNumber
+        tagNumber: tagData.tagNumber,
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum
       })
       if (res && res.sorterAllocation) {
         setTagData(prev => ({ ...prev, sorterAllocation: res.sorterAllocation }))
@@ -395,14 +443,33 @@ export default function BaggageDrop() {
               <span className="material-symbols-outlined text-[26px]">luggage</span>
             </div>
             <div className="flex flex-col">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-headline-sm text-headline-sm text-primary tracking-tight font-bold">AeroGate</span>
                 <span className="px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm uppercase tracking-wide font-bold">
                   Self-Drop #04
                 </span>
+                <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#006194] text-white text-xs font-bold shadow-sm">
+                  <span className="material-symbols-outlined text-[14px]">door_front</span>
+                  <select
+                    aria-label="Select Gate for Baggage Drop"
+                    value={selectedGate?.boardingGateId || ''}
+                    onChange={(e) => handleGateChange(e.target.value)}
+                    className="bg-transparent text-white font-bold text-xs outline-none cursor-pointer"
+                  >
+                    {gates.length === 0 ? (
+                      <option value="" className="text-[#131b2e]">Gate B22 (QR-082)</option>
+                    ) : (
+                      gates.map((g) => (
+                        <option key={g.boardingGateId} value={g.boardingGateId} className="text-[#131b2e]">
+                          Gate {g.gateCode} {g.connectedFlight ? `(${g.connectedFlight.flightNumber})` : '(No Flight)'}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
               </div>
               <span className="font-label-sm text-label-sm text-on-surface-variant">
-                Terminal 2 • International Departures • SkyWay Alliance
+                Connected Flight: <strong className="text-on-surface">{activeFlightNum} • {activeDestName}</strong>
               </span>
             </div>
           </div>

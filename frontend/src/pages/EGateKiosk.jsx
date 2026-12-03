@@ -45,8 +45,14 @@ export default function EGateKiosk() {
   const [verificationFailed, setVerificationFailed] = useState(false)
   const [failureReason, setFailureReason] = useState('')
 
-  // Passenger data state - Populated strictly from OCR
+  // Passenger data state - Populated strictly from OCR & Gate Selection
   const [passenger, setPassenger] = useState(INITIAL_PASSENGER)
+  const [gates, setGates] = useState([])
+  const [selectedGate, setSelectedGate] = useState(null)
+
+  const activeGateCode = selectedGate?.gateCode || 'B22'
+  const activeFlightNum = selectedGate?.connectedFlight?.flightNumber || passenger.flightNumber || 'QR-082'
+  const activeDestLabel = selectedGate?.connectedFlight?.destinationLabel || passenger.destination || 'Doha (DOH)'
 
   // Custom photo upload & webcam states
   const [passportUploadedFile, setPassportUploadedFile] = useState(null)
@@ -64,11 +70,32 @@ export default function EGateKiosk() {
   const passportFileInputRef = useRef(null)
   const faceFileInputRef = useRef(null)
 
-  // Initialize Kiosk session
+  // Initialize Kiosk session & load gates + connected flights
   useEffect(() => {
     async function initKioskSession() {
+      let defGate = null
       try {
-        const data = await SmartGateApi.createKioskSession({ kiosk_id: 'KIOSK-B22', flight_id: 'QR-082' })
+        const gList = await SmartGateApi.getGates()
+        if (Array.isArray(gList) && gList.length > 0) {
+          setGates(gList)
+          defGate = gList.find((g) => g.gateCode === 'B22') || gList[0]
+          setSelectedGate(defGate)
+          setPassenger((prev) => ({
+            ...prev,
+            gate: `Gate ${defGate.gateCode}`,
+            flightNumber: defGate.connectedFlight?.flightNumber || prev.flightNumber,
+            destination: defGate.connectedFlight?.destinationLabel || prev.destination,
+            token: `EGATE-${defGate.gateCode}-PENDING`,
+          }))
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        const data = await SmartGateApi.createKioskSession({
+          kiosk_id: `KIOSK-${defGate?.gateCode || 'B22'}`,
+          flight_id: defGate?.connectedFlight?.flightNumber || 'QR-082'
+        })
         if (data?.session_id) {
           setSessionId(data.session_id)
         }
@@ -78,6 +105,24 @@ export default function EGateKiosk() {
     }
     initKioskSession()
   }, [])
+
+  const handleGateChange = (gateIdStr) => {
+    const g = gates.find((item) => String(item.boardingGateId) === String(gateIdStr))
+    if (!g) return
+    setSelectedGate(g)
+    setDocScanned(false)
+    setFaceMatched(false)
+    setVerificationFailed(false)
+    setDocScanError(null)
+    setCurrentStep(1)
+    setPassenger((prev) => ({
+      ...prev,
+      gate: `Gate ${g.gateCode}`,
+      flightNumber: g.connectedFlight?.flightNumber || 'UNASSIGNED',
+      destination: g.connectedFlight?.destinationLabel || 'No Connected Flight',
+      token: `EGATE-${g.gateCode}-PENDING`,
+    }))
+  }
 
   // Step 4 Countdown Timer
   useEffect(() => {
@@ -282,6 +327,9 @@ export default function EGateKiosk() {
       const scanRes = await SmartGateApi.scanPassportImage({
         image_base64: customPassportImage,
         save_to_database: true,
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum,
       })
 
       if (!scanRes || scanRes.success === false || !scanRes.passport) {
@@ -289,6 +337,13 @@ export default function EGateKiosk() {
           scanRes?.error ||
           'Document scan failed: No valid passport or MRZ detected. Please upload an official passport data page.'
         setDocScanError(errMsg)
+        setDocScanning(false)
+        setApiLoading(false)
+        return
+      }
+
+      if (scanRes.gateAccessAllowed === false) {
+        setDocScanError(scanRes.gateAccessMessage || `Access Denied at Gate ${activeGateCode}: Passenger is not booked on Flight ${activeFlightNum}.`)
         setDocScanning(false)
         setApiLoading(false)
         return
@@ -442,7 +497,10 @@ export default function EGateKiosk() {
 
       await SmartGateApi.enrollBiometrics({
         passengerId: dbSavedStatus?.passengerId || 1,
-        capturedFaceBase64: liveFaceImg
+        capturedFaceBase64: liveFaceImg,
+        boardingGateId: selectedGate?.boardingGateId,
+        gateCode: selectedGate?.gateCode,
+        flightNumber: activeFlightNum,
       }).catch(() => {})
 
       // If matched, advance to clearance
@@ -593,20 +651,38 @@ export default function EGateKiosk() {
         {/* Live Flight Context Tag & Stepper */}
         <div className="relative z-10 w-full max-w-4xl mx-auto mb-6 shrink-0">
           <div className="flex flex-col md:flex-row items-center justify-between gap-4 bg-surface-container-lowest/95 backdrop-blur-md px-6 py-3.5 rounded-2xl shadow-sm border border-surface-container-high">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 flex-wrap">
               <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-surface-container-high text-primary">
                 <Plane size={19} aria-hidden="true" />
               </span>
               <div className="flex flex-col">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-primary text-white text-xs font-bold shadow-sm">
+                    <select
+                      aria-label="Select E-Gate"
+                      value={selectedGate?.boardingGateId || ''}
+                      onChange={(e) => handleGateChange(e.target.value)}
+                      className="bg-transparent text-white font-bold text-xs outline-none cursor-pointer"
+                    >
+                      {gates.length === 0 ? (
+                        <option value="" className="text-[#131b2e]">Gate B22 (QR-082)</option>
+                      ) : (
+                        gates.map((g) => (
+                          <option key={g.boardingGateId} value={g.boardingGateId} className="text-[#131b2e]">
+                            Gate {g.gateCode} {g.connectedFlight ? `(${g.connectedFlight.flightNumber})` : '(No Flight)'}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
                   <span className="font-bold text-sm text-on-surface uppercase tracking-wider">
-                    Flight {passenger.flightNumber} • {passenger.destination}
+                    Flight {activeFlightNum} • {activeDestLabel}
                   </span>
                   <span className="inline-flex w-2 h-2 rounded-full bg-secondary animate-pulse"></span>
-                  <span className="text-xs text-secondary uppercase font-bold">Gate B22 Open</span>
+                  <span className="text-xs text-secondary uppercase font-bold">Gate {activeGateCode} Open</span>
                 </div>
                 <span className="text-xs text-on-surface-variant font-medium">
-                  {ocrExtractedData ? `${passenger.name} (${passenger.nationality}) • Passport ${passenger.passportNumber}` : 'Gate B22 • Concourse South • Awaiting Passport Document Scan'}
+                  {ocrExtractedData ? `${passenger.name} (${passenger.nationality}) • Passport ${passenger.passportNumber}` : `Gate ${activeGateCode} • Concourse South • Awaiting Passport Document Scan`}
                 </span>
               </div>
             </div>

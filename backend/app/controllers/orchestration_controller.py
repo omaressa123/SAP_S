@@ -35,7 +35,7 @@ router = APIRouter()
 MODEL_COMPATIBILITY: Dict[str, Dict[str, Any]] = {
     "face_recognition": {
         "agent_type": "Face Recognition Agent",
-        "compatible_device_types": ["camera", "kiosk", "security_gate", "boarding_gate", "egate"],
+        "compatible_device_types": ["camera", "kiosk", "checkin_kiosk", "security_gate", "boarding_gate", "boarding_gate_display", "egate"],
         "default_input": "Camera Feed / Kiosk Capture",
         "default_output": "Biometric Verification & Gate Control",
         "runtime_agent_id": "identity_agent",
@@ -168,6 +168,7 @@ def _sync_deployments_health(db: Session) -> List[AgentDeployment]:
     model_map = {m["id"]: m for m in AI_MODULES}
     health_cache: Dict[str, Dict[str, Any]] = {}
     equip_map = {e.equipment_id: e for e in db.query(Equipment).all()}
+    cam_map = {c.equipment_id: c for c in db.query(Camera).all() if c.equipment_id is not None}
 
     for dep in deployments:
         if dep.status == "stopped":
@@ -195,13 +196,17 @@ def _sync_deployments_health(db: Session) -> List[AgentDeployment]:
                 )
             continue
 
-        # Check assigned device status
+        # Check assigned device status (including Camera.status for CCTV devices)
         equip = equip_map.get(dep.device_id) if dep.device_id is not None else None
-        if dep.device_id is not None and (equip is None or (equip.status or "").lower() in ("offline", "fault", "down", "maintenance")):
+        cam = cam_map.get(dep.device_id) if dep.device_id is not None else None
+        eq_status = (equip.status or "").lower() if equip else ""
+        cam_status = (cam.status or "").lower() if cam else ""
+        if dep.device_id is not None and (equip is None or eq_status in ("offline", "fault", "down", "maintenance") or cam_status in ("offline", "down")):
+            bad_state = eq_status if eq_status in ("offline", "fault", "down", "maintenance") else cam_status
             reason = (
                 f"Assigned device #{dep.device_id} not found in database."
                 if equip is None
-                else f"Assigned device {equip.label or dep.device_id} is '{equip.status}'."
+                else f"Assigned device {equip.label or dep.device_id} is '{bad_state}'."
             )
             prev_status = dep.status
             dep.status = "offline"
@@ -220,6 +225,28 @@ def _sync_deployments_health(db: Session) -> List[AgentDeployment]:
                     description=reason,
                     agent_status="offline",
                     recommended_action="Check device connectivity or redeploy this agent to an available device.",
+                )
+            continue
+
+        if dep.device_id is not None and eq_status == "degraded":
+            prev_status = dep.status
+            dep.status = "degraded"
+            dep.processing_status = "degraded"
+            dep.last_error = f"Assigned device {equip.label or dep.device_id} is reporting 'degraded' health."
+            dep.last_heartbeat = datetime.utcnow()
+            if prev_status != "degraded":
+                _emit_notification(
+                    db,
+                    deployment=dep,
+                    agent_name=dep.agent_name,
+                    model_name=dep.model_name,
+                    device_id=dep.device_id,
+                    device_label=dep.device_label,
+                    severity="warning",
+                    event_kind="performance_degraded",
+                    description=dep.last_error,
+                    agent_status="degraded",
+                    recommended_action="Inspect gate hardware telemetry or route passengers to adjacent gate.",
                 )
             continue
 
@@ -384,8 +411,8 @@ def list_devices(db: Session = Depends(get_db)):
             "model": eq.model,
             "status": eq.status,
             "zone_id": eq.zone_id,
-            "zone_name": zone.name if zone else None,
-            "location": cam.location if cam else (zone.name if zone else None),
+            "zone_name": zone.zone_name if zone else None,
+            "location": cam.location if cam else (zone.zone_name if zone else None),
             "camera_id": cam.camera_id if cam else None,
             "deployed_agents": dep_counts.get(eq.equipment_id, 0),
         })
@@ -502,7 +529,7 @@ def create_deployment(payload: DeploymentCreateRequest, db: Session = Depends(ge
         if not location:
             cam = db.query(Camera).filter(Camera.equipment_id == equip.equipment_id).first()
             zone = db.query(Zone).filter(Zone.zone_id == equip.zone_id).first() if equip.zone_id else None
-            location = (cam.location if cam else None) or (zone.name if zone else None)
+            location = (cam.location if cam else None) or (zone.zone_name if zone else None)
 
     probe = _probe_model_health(model)
     status = "running" if probe["reachable"] else "failed"

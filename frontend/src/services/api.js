@@ -78,13 +78,11 @@ export const SmartGateApi = {
     })
   }),
 
+  getGates: () => api('/api/v1/flights/gates'),
+
   verifyAndBoard: (payload = {}) => api('/api/v1/boarding-gate/verify-and-board', {
     method: 'POST',
-    body: JSON.stringify({
-      boardingGateId: 22,
-      flightId: 1,
-      ...payload
-    })
+    body: JSON.stringify(payload)
   }),
 
   enrollGateFace: (payload = {}) => api('/api/v1/boarding-gate/enroll-face', {

@@ -25,17 +25,24 @@ from ..database import get_db
 from ..models.identity import Passenger, TravelDocument, Country, FaceEnrollment
 from ..models.flights import Flight, Booking, Airport
 from ..services.storage_service import storage_service
+from ..services.gate_service import resolve_gate_and_flight, check_passenger_gate_access
 
 class ScanPassportRequest(BaseModel):
     kioskEquipmentId: Optional[int] = 4
     rawMrzCode: Optional[str] = "P<USAMERCER<<ALEX<<<<<<<<<<<<<<<<<<<<<<<<<<<P982301A<4USA8806124M3101018<<<<<<<<<<<<<<06"
     scannedImageBase64: Optional[str] = ""
     documentType: Optional[str] = "passport"
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightNumber: Optional[str] = None
 
 class EnrollFaceRequest(BaseModel):
     passengerId: Optional[int] = 1
     kioskEquipmentId: Optional[int] = 4
     capturedFaceBase64: Optional[str] = ""
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightNumber: Optional[str] = None
 
 @router.post("/passport/scan", dependencies=[Depends(verify_api_key)])
 def scan_passport(payload: ScanPassportRequest, db: Session = Depends(get_db)):
@@ -109,17 +116,22 @@ def scan_passport(payload: ScanPassportRequest, db: Session = Depends(get_db)):
     full_name = passenger.full_name
     country_code = passenger.nationality_country_code or country_code
 
-    # Query or create booking
-    booking = db.query(Booking).filter(Booking.passenger_id == p_id).first()
-    fl_qr = db.query(Flight).filter(Flight.flight_number == "QR-082").first()
-    if not fl_qr:
-        fl_qr = db.query(Flight).first()
+    # Query or create booking against the selected gate's connected flight
+    gate_obj, flight_obj = resolve_gate_and_flight(
+        db,
+        boarding_gate_id=payload.boardingGateId,
+        gate_code=payload.gateCode,
+        flight_number=payload.flightNumber,
+    )
+    gate_code = gate_obj.gate_number if gate_obj else "B22"
+    fl_qr = flight_obj or db.query(Flight).filter(Flight.flight_number == "QR-082").first() or db.query(Flight).first()
 
+    booking = db.query(Booking).filter(Booking.passenger_id == p_id).order_by(Booking.booking_id.desc()).first()
     if not booking:
         booking = Booking(
             passenger_id=p_id,
             flight_id=fl_qr.flight_id if fl_qr else 1,
-            booking_reference=f"QR82-P{p_id}-TICKET",
+            booking_reference=f"{(fl_qr.flight_number if fl_qr else 'QR082').replace('-', '')}-P{p_id}-TICKET",
             seat_number="18B",
             booking_class="Economy",
             booking_status="confirmed",
@@ -130,8 +142,22 @@ def scan_passport(payload: ScanPassportRequest, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(booking)
 
-    flight = db.query(Flight).filter(Flight.flight_id == booking.flight_id).first() if booking else fl_qr
+    access = check_passenger_gate_access(db, p_id, gate_obj, fl_qr)
+    flight = access.get("passengerFlight") or fl_qr
     flight_num = flight.flight_number if flight else "QR-082"
+    assigned_gate_code = access["assignedGate"].gate_number if access.get("assignedGate") else gate_code
+    dest_label = "Doha (DOH)"
+    if flight and flight.destination_airport_id:
+        dest_apt = db.query(Airport).filter(Airport.airport_id == flight.destination_airport_id).first()
+        if dest_apt:
+            dest_label = f"{dest_apt.city} ({dest_apt.iata_code})"
+
+    gate_access_allowed = bool(access["allowed"])
+    gate_access_msg = (
+        f"Access Granted for Gate {gate_code} ({fl_qr.flight_number if fl_qr else flight_num})."
+        if gate_access_allowed
+        else f"Access Denied at Gate {gate_code}: Booked on {flight_num} (Gate {assigned_gate_code}), not {fl_qr.flight_number if fl_qr else ''}."
+    )
 
     return success_response(data={
         "passportNumber": passport_num or "A16041745",
@@ -139,6 +165,11 @@ def scan_passport(payload: ScanPassportRequest, db: Session = Depends(get_db)):
         "nationalityCountryCode": country_code,
         "dateOfBirth": dob,
         "documentType": payload.documentType or "passport",
+        "gateAccessAllowed": gate_access_allowed,
+        "gateAccessMessage": gate_access_msg,
+        "selectedGate": gate_code,
+        "connectedFlight": fl_qr.flight_number if fl_qr else flight_num,
+        "assignedGate": assigned_gate_code,
         "matchingPassenger": {
             "passengerId": p_id,
             "profileFound": True,
@@ -146,10 +177,10 @@ def scan_passport(payload: ScanPassportRequest, db: Session = Depends(get_db)):
                 "bookingId": booking.booking_id if booking else 101,
                 "flightNumber": flight_num,
                 "seatNumber": booking.seat_number if booking else "18B",
-                "gate": "B22",
+                "gate": assigned_gate_code,
                 "group": "Zone 2",
                 "class": booking.booking_class if booking else "Economy",
-                "destination": "Doha (DOH)"
+                "destination": dest_label
             }
         }
     })
@@ -443,6 +474,9 @@ class ScanPassportImageRequest(BaseModel):
     image_base64: str
     manual_mrz_text: Optional[str] = None
     save_to_database: Optional[bool] = True
+    boardingGateId: Optional[int] = None
+    gateCode: Optional[str] = None
+    flightNumber: Optional[str] = None
 
 
 @router.post("/scan-passport-image")
@@ -595,16 +629,24 @@ def scan_passport_image(payload: ScanPassportImageRequest, db: Session = Depends
                     result["faceUrl"] = face_cloud_url
                 except Exception:
                     db.rollback()
-            # Ensure booking is attached to response
+            # Ensure booking & gate access check is attached to response
             if p_id:
                 try:
-                    b = db.query(Booking).filter(Booking.passenger_id == p_id).first()
-                    fl_qr = db.query(Flight).filter(Flight.flight_number == "QR-082").first() or db.query(Flight).first()
+                    gate_obj, flight_obj = resolve_gate_and_flight(
+                        db,
+                        boarding_gate_id=payload.boardingGateId,
+                        gate_code=payload.gateCode,
+                        flight_number=payload.flightNumber,
+                    )
+                    gate_code = gate_obj.gate_number if gate_obj else "B22"
+                    fl_qr = flight_obj or db.query(Flight).filter(Flight.flight_number == "QR-082").first() or db.query(Flight).first()
+
+                    b = db.query(Booking).filter(Booking.passenger_id == p_id).order_by(Booking.booking_id.desc()).first()
                     if not b and fl_qr:
                         b = Booking(
                             passenger_id=p_id,
                             flight_id=fl_qr.flight_id,
-                            booking_reference=f"QR82-P{p_id}-TICKET",
+                            booking_reference=f"{(fl_qr.flight_number or 'QR082').replace('-', '')}-P{p_id}-TICKET",
                             seat_number="18B",
                             booking_class="Economy",
                             booking_status="confirmed",
@@ -615,12 +657,28 @@ def scan_passport_image(payload: ScanPassportImageRequest, db: Session = Depends
                         db.commit()
                         db.refresh(b)
 
-                    flight = db.query(Flight).filter(Flight.flight_id == b.flight_id).first() if b else fl_qr
+                    access = check_passenger_gate_access(db, p_id, gate_obj, fl_qr)
+                    flight = access.get("passengerFlight") or fl_qr
+                    assigned_gate_code = access["assignedGate"].gate_number if access.get("assignedGate") else gate_code
                     dest = "Doha (DOH)"
                     if flight and flight.destination_airport_id:
                         dest_apt = db.query(Airport).filter(Airport.airport_id == flight.destination_airport_id).first()
                         if dest_apt:
                             dest = f"{dest_apt.city or dest_apt.airport_name} ({dest_apt.iata_code or 'DOH'})"
+
+                    gate_access_allowed = bool(access["allowed"])
+                    flight_num = flight.flight_number if flight else "QR-082"
+                    gate_access_msg = (
+                        f"Access Granted for Gate {gate_code} ({fl_qr.flight_number if fl_qr else flight_num})."
+                        if gate_access_allowed
+                        else f"Access Denied at Gate {gate_code}: Booked on {flight_num} (Gate {assigned_gate_code}), not {fl_qr.flight_number if fl_qr else ''}."
+                    )
+
+                    result["gateAccessAllowed"] = gate_access_allowed
+                    result["gateAccessMessage"] = gate_access_msg
+                    result["selectedGate"] = gate_code
+                    result["connectedFlight"] = fl_qr.flight_number if fl_qr else flight_num
+                    result["assignedGate"] = assigned_gate_code
 
                     p_record = db.query(Passenger).filter(Passenger.passenger_id == p_id).first()
                     result["matchingPassenger"] = {
@@ -632,10 +690,10 @@ def scan_passport_image(payload: ScanPassportImageRequest, db: Session = Depends
                         "linkedBooking": {
                             "bookingId": b.booking_id if b else 101,
                             "bookingReference": b.booking_reference if b else f"QR82-P{p_id}",
-                            "flightNumber": flight.flight_number if flight else "QR-082",
+                            "flightNumber": flight_num,
                             "destination": dest,
                             "seatNumber": b.seat_number if b else "18B",
-                            "gate": "B22",
+                            "gate": assigned_gate_code,
                             "group": "Zone 2",
                             "class": b.booking_class if b else "Economy"
                         }

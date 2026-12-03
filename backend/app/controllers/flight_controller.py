@@ -13,8 +13,17 @@ from ..models.security import BoardingGate, BoardingLog
 from ..models.identity import Passenger, TravelDocument, FaceEnrollment
 from ..models.check_in import Bag
 from ..models.agents import AirportEvent
+from ..services.gate_service import get_gates_with_flights
 
 router = APIRouter()
+
+
+@router.get("/gates")
+def get_all_gates(db: Session = Depends(get_db)):
+    """
+    Fetch all boarding gates with their connected flight from PostgreSQL.
+    """
+    return success_response(data=get_gates_with_flights(db))
 
 @router.get("/all")
 @router.get("")
